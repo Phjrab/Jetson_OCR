@@ -1,6 +1,6 @@
 # Jetson OCR for Jetson Orin Nano
 
-High-accuracy real-time OCR for NVIDIA Jetson Orin Nano using PaddleOCR, tuned for Korean and English book pages.
+Run PaddleOCR on live camera frames from a Jetson Orin Nano. The standalone program emits recognized text and coordinates over UDP. The Flask app serves a video stream and a JSON summary.
 
 ## What This Project Uses
 
@@ -13,12 +13,15 @@ High-accuracy real-time OCR for NVIDIA Jetson Orin Nano using PaddleOCR, tuned f
 ## Files
 
 - [setup_jetson_ocr.sh](setup_jetson_ocr.sh)
-- [main.py](main.py)
+- [main.py](main.py) — PP-OCRv4 camera capture and UDP output
+- [app.py](app.py) — PP-OCRv3 web stream and results API
 - [requirements.txt](requirements.txt)
 
 ## Setup
 
-1. Make the setup script executable:
+Start at the root of a cloned checkout. The published wheel targets Linux AArch64, CPython 3.10 and Orin compute capability 8.7.
+
+1. Make the setup script executable.
 
 ```bash
 chmod +x setup_jetson_ocr.sh
@@ -39,11 +42,14 @@ PaddlePaddle does not ship a single universal `paddlepaddle-gpu` wheel for Jetso
 Optimized wheel for Jetson Orin Nano (Compute Capability 8.7, CUDA 12.6, Python 3.10):
 
 ```bash
-cd /home/jetson_orin_nano/project/Jetson_OCR
 source .venv/bin/activate
 wget https://github.com/Phjrab/Jetson_OCR/releases/download/v3.3.0-jetson-orin-nano-8.7/paddlepaddle_gpu-3.3.0.dev20251226-cp310-cp310-linux_aarch64.whl
-pip install ./paddlepaddle_gpu-3.3.0.dev20251226-cp310-cp310-linux_aarch64.whl
+echo 'f2b16ba15e776c1040b5b72177506de776357fffd4b6ca1033ef3175380d6f01  paddlepaddle_gpu-3.3.0.dev20251226-cp310-cp310-linux_aarch64.whl' | sha256sum -c -
+python -m pip install ./paddlepaddle_gpu-3.3.0.dev20251226-cp310-cp310-linux_aarch64.whl
+python -c "import paddle; paddle.utils.run_check()"
 ```
+
+The [release asset](https://github.com/Phjrab/Jetson_OCR/releases/tag/v3.3.0-jetson-orin-nano-8.7) records the checksum above. Setup can finish after printing a warning when Paddle is missing, so run the Paddle check before opening the camera.
 
 Alternatively, if the wheel is already in the project directory:
 
@@ -59,11 +65,11 @@ Official install references:
 - PaddlePaddle install guide: https://www.paddlepaddle.org.cn/install/quick
 - PaddlePaddle documentation: https://www.paddlepaddle.org.cn/documentation/docs/en/install/quick_start.html
 
-Manual install flow:
+Set `PADDLE_WHEEL` to the downloaded wheel before running this command.
 
 ```bash
 # Example: install the wheel you downloaded for Jetson/L4T
-pip install /path/to/paddlepaddle_gpu-<version>-cp310-cp310-linux_aarch64.whl
+python -m pip install "$PADDLE_WHEEL"
 ```
 
 If you already have the wheel file, you can also use the environment variable before running the setup script:
@@ -90,10 +96,10 @@ conda deactivate
 
 # 2. Install system dependencies for packaging
 sudo apt-get update
-sudo apt-get install -y patchelf libGL
+sudo apt-get install -y patchelf libgl1 ninja-build
 
 # 3. Set up Python virtual environment with pinned versions
-source ~/project/Jetson_OCR/.venv/bin/activate
+source .venv/bin/activate
 pip install --upgrade pip
 pip install "setuptools==58.2.0" "numpy<2.0.0" wheel
 ```
@@ -126,14 +132,13 @@ cmake .. \
 
 **Step 3: Compile (Adaptive Core Strategy)**
 
-To avoid "Killed" errors from memory exhaustion, use a two-phase compilation strategy:
+If the build runs out of memory, retry with fewer parallel jobs.
 
 ```bash
 # Phase 1: Start with 6 cores for speed
 ninja -j6 2>&1 | tee build_output.log
 
-# Phase 2: If "Killed" error occurs around build step ~700,
-# restart with reduced cores to escape heavy Fused Kernel compilation
+# Optional retry with fewer parallel jobs
 ninja -j2 2>&1 | tee -a build_output.log
 ```
 
@@ -152,23 +157,23 @@ python3 -c "import paddle; paddle.utils.run_check()"
 
 ## Performance Tuning
 
-Enable maximum Jetson performance before launching OCR:
+On a Jetson, check the power profiles supported by your device before selecting a mode. `jetson_clocks` changes device-wide clocks.
 
 ```bash
-sudo nvpmodel -m 0
-sudo jetson_clocks
+sudo nvpmodel -q
+sudo jetson_clocks --show
 ```
 
 ## Run
 
-**Standalone Mode (Local Display - OpenCV):**
+**Standalone UDP output**
 
 ```bash
 source .venv/bin/activate
 python main.py
 ```
 
-**Web Streaming Mode (SSH-Friendly - Flask):**
+**Flask web stream**
 
 For SSH environments without X11 forwarding, use the Flask web server for real-time visualization in a browser:
 
@@ -178,34 +183,28 @@ pip install -r requirements.txt  # Ensure Flask is installed
 python app.py
 ```
 
-Then open a browser on your client machine and navigate to:
+The Flask server listens on all interfaces on port 5000. The browser requests MJPEG frames from `/video_feed` and the latest text and scores from `/ocr_results`. Open one of these addresses.
+
 - **Local:** `http://127.0.0.1:5000`
 - **Remote:** `http://<jetson-ip>:5000` (replace `<jetson-ip>` with your Jetson's IP address)
 
-**Performance Notes:**
-- Flask app downsamples frames to 320×240 for OCR inference (2× faster), then upscales results for 640×480 display.
-- Supports multiple simultaneous browser connections with threaded Flask server.
-- Korean text rendering uses PIL + Nanum Gothic font; install with: `sudo apt-get install fonts-nanum`
+## Camera input and output
 
-## Runtime Notes
-
-- Default camera source is `/dev/video0`.
-- The script uses 1920x1080 capture by default for accuracy.
-- Korean overlay rendering depends on a Korean-capable font such as Noto Sans CJK or Nanum Gothic.
-- `enable_mkldnn` is disabled because this is an ARM Jetson target, not x86.
-- TensorRT support is exposed as a placeholder flag and only works if your PaddlePaddle wheel and inference stack support it.
+- `main.py` requests 1920×1080 frames at 30 FPS from camera 0 by default. It sends detections with a score above 0.6 as UTF-8 JSON containing text, center coordinates and score to `127.0.0.1:5005`. It also prints the payload to the terminal. Stop capture with Ctrl+C.
+- `app.py` requests 640×480 frames from camera 0 and passes the captured frame to PP-OCRv3. The web view displays text with a score above 0.4. The camera feed and recognized text are visible to clients that can reach the Flask server.
+- The web overlay uses a Korean-capable font. Install `fonts-nanum` if characters render as boxes.
 
 ## Accuracy-Oriented Model Guidance
 
-For best results on books and printed text, keep the default high-accuracy configuration and, if needed, point PaddleOCR to a PP-OCRv4 or server-grade model directory using the command-line options in `main.py`.
+The standalone program defaults to PP-OCRv4. Use `--det-model-dir` and `--rec-model-dir` to select compatible local model directories.
 
 ## Dependency Requirements
 
 | Package | Version | Notes |
 |---------|---------|-------|
-| **paddlepaddle-gpu** | 3.0.0b1 ~ 3.3.0.dev | **[CRITICAL]** Direct wheel build required. Never use `pip install paddlepaddle-gpu`. Install from [GitHub Releases](https://github.com/Phjrab/Jetson_OCR/releases/tag/v3.3.0-jetson-orin-nano-8.7) only. |
+| **paddlepaddle-gpu** | 3.0.0b1 ~ 3.3.0.dev | Use the matching Jetson GPU wheel from [GitHub Releases](https://github.com/Phjrab/Jetson_OCR/releases/tag/v3.3.0-jetson-orin-nano-8.7) or a compatible Jetson source build. |
 | paddleocr | >=2.8.1 | OCR core library |
-| **numpy** | >=1.23.0, <2.0.0 | **[CRITICAL]** NumPy 2.x breaks binary compatibility. Pinned to 1.x range. |
+| **numpy** | >=1.23.0, <2.0.0 | The requirements file pins NumPy to the 1.x range. |
 | **setuptools** | ==58.2.0 | **[IMPORTANT]** Latest versions cause distutils build errors on ARM. Pinned in setup script. |
 | opencv-python | >=4.6.0 | Use standard version, not headless variant for Jetson. |
 | Pillow | >=10.0.0 | Image processing and text overlay rendering. |
@@ -219,3 +218,9 @@ For best results on books and printed text, keep the default high-accuracy confi
 - **"distutils not found"** → setuptools version mismatch. The setup script pins it to 58.2.0; if not applied, run: `pip install setuptools==58.2.0`
 - **Korean text appears as boxes or garbled** → Install a Korean-capable font: `sudo apt-get install fonts-noto-cjk fonts-nanum`
 - **Camera does not open** → Confirm `/dev/video0` exists and no other app is using it: `ls -l /dev/video0`
+
+## Verification and branches
+
+The hardware acceptance environment is a Jetson with a compatible GPU wheel, camera and Korean font. For this README update the setup script passed Bash syntax checking, both Python entry points passed syntax checks, and the published wheel's metadata was verified. Camera, GPU performance and OCR accuracy require a hardware run.
+
+`main` is the base branch. Submit tested changes from a short-lived branch through a pull request.
